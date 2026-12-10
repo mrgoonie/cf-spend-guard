@@ -1,0 +1,23 @@
+name = "cf-spend-guard"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# Chạy mỗi 15 phút
+[triggers]
+crons = ["*/15 * * * *"]
+
+# KV dùng chung: các Worker app đọc key "SPEND_KILL" để tự tắt
+
+[[kv_namespaces]]
+binding = "GUARD_KV"
+id = "REPLACE_WITH_KV_ID"
+
+[vars]
+# Ngày bắt đầu chu kỳ billing (xem trên trang Billing), 1-28
+BILLING_DAY = "1"
+# Ngưỡng mỗi chu kỳ. Ngưỡng cảnh báo = 50% ngưỡng kill
+MAX_D1_ROWS_READ = "50000000000"      # 50 tỷ (~ $25 phần vượt)
+MAX_D1_ROWS_WRITTEN = "100000000"     # 100 triệu
+MAX_WORKER_REQUESTS = "50000000"      # 50 triệu
+CF_ACCOUNT_ID = "REPLACE_WITH_ACCOUNT_ID"
+# Secrets (wrangler secret put): CF_API_TOKEN, ALERT_WEBHOOK (tùy chọn, Discord/Slack), TG_BOT_TOKEN + TG_CHAT_ID (tùy chọn)
