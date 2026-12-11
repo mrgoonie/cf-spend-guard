@@ -1,45 +1,48 @@
-// Cron Worker: đọc usage D1 + Workers của chu kỳ billing hiện tại qua GraphQL Analytics,
-// gửi cảnh báo ở 50% ngưỡng và bật cờ KV "SPEND_KILL" khi vượt 100% ngưỡng.
-const GQL = "https://api.cloudflare.com/client/v4/graphql";
+// Cron Worker: reads per-database D1 usage and per-script request counts for the current
+// billing period, then replaces the offending Workers with a 503 stub via the Cloudflare API.
+// No change is needed in the app Workers themselves.
+import { graphql, listScripts } from "./cloudflare-api.js";
+import { killScript, restoreScript, listKilled } from "./worker-kill-switch.js";
 
 const QUERY = `query($acc: string!, $start: Date!, $end: Date!, $startTs: Time!, $endTs: Time!) {
   viewer { accounts(filter: {accountTag: $acc}) {
     d1: d1AnalyticsAdaptiveGroups(limit: 10000, filter: {date_geq: $start, date_leq: $end}) {
-      sum { rowsRead rowsWritten }
+      dimensions { databaseId } sum { rowsRead rowsWritten }
     }
     workers: workersInvocationsAdaptive(limit: 10000, filter: {datetime_geq: $startTs, datetime_leq: $endTs}) {
-      sum { requests }
+      dimensions { scriptName } sum { requests }
     }
   } }
 }`;
 
-// Ngày bắt đầu chu kỳ billing (UTC) theo BILLING_DAY
+// Billing period start (UTC) from BILLING_DAY
 function periodStart(now, day) {
   const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), day));
   if (d > now) d.setUTCMonth(d.getUTCMonth() - 1);
   return d;
 }
 
+function groupSum(rows, dim, fields) {
+  const out = {};
+  for (const r of rows || []) {
+    const k = r.dimensions[dim];
+    out[k] ||= Object.fromEntries(fields.map((f) => [f, 0]));
+    for (const f of fields) out[k][f] += r.sum[f] || 0;
+  }
+  return out;
+}
+
 async function getUsage(env) {
   const now = new Date();
   const start = periodStart(now, Number(env.BILLING_DAY || 1));
-  const res = await fetch(GQL, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${env.CF_API_TOKEN}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ query: QUERY, variables: {
-      acc: env.CF_ACCOUNT_ID,
-      start: start.toISOString().slice(0, 10), end: now.toISOString().slice(0, 10),
-      startTs: start.toISOString(), endTs: now.toISOString(),
-    } }),
+  const a = await graphql(env, QUERY, {
+    acc: env.CF_ACCOUNT_ID,
+    start: start.toISOString().slice(0, 10), end: now.toISOString().slice(0, 10),
+    startTs: start.toISOString(), endTs: now.toISOString(),
   });
-  const json = await res.json();
-  if (json.errors?.length) throw new Error(JSON.stringify(json.errors));
-  const a = json.data.viewer.accounts[0] || {};
-  const sum = (rows, k) => (rows || []).reduce((t, r) => t + (r.sum?.[k] || 0), 0);
   return {
-    d1RowsRead: sum(a.d1, "rowsRead"),
-    d1RowsWritten: sum(a.d1, "rowsWritten"),
-    workerRequests: sum(a.workers, "requests"),
+    databases: groupSum(a.d1, "databaseId", ["rowsRead", "rowsWritten"]),
+    scripts: groupSum(a.workers, "scriptName", ["requests"]),
   };
 }
 
@@ -53,40 +56,67 @@ async function alert(env, text) {
   await Promise.allSettled(jobs);
 }
 
-async function check(env) {
-  const u = await getUsage(env);
-  const limits = {
-    d1RowsRead: Number(env.MAX_D1_ROWS_READ),
-    d1RowsWritten: Number(env.MAX_D1_ROWS_WRITTEN),
-    workerRequests: Number(env.MAX_WORKER_REQUESTS),
-  };
-  const over = Object.keys(limits).filter((k) => u[k] >= limits[k]);
-  const warn = Object.keys(limits).filter((k) => u[k] >= limits[k] * 0.5 && !over.includes(k));
-  const line = (k) => `${k}: ${u[k].toLocaleString()} / ${limits[k].toLocaleString()}`;
+// Which scripts the guard may touch: never itself, and only names matching GUARD_SCOPE (regex) if set.
+function inScope(env, name) {
+  if (name.startsWith("cf-spend-guard")) return false;
+  return env.GUARD_SCOPE ? new RegExp(env.GUARD_SCOPE).test(name) : true;
+}
 
-  if (over.length && !(await env.GUARD_KV.get("SPEND_KILL"))) {
-    await env.GUARD_KV.put("SPEND_KILL", JSON.stringify({ at: new Date().toISOString(), over }));
-    await alert(env, `🛑 [${env.CF_ACCOUNT_ID}] Vượt ngưỡng, đã bật SPEND_KILL\n${over.map(line).join("\n")}`);
-  } else if (warn.length && !(await env.GUARD_KV.get("SPEND_WARNED"))) {
-    // Cảnh báo 1 lần / 24h
-    await env.GUARD_KV.put("SPEND_WARNED", "1", { expirationTtl: 86400 });
-    await alert(env, `⚠️ [${env.CF_ACCOUNT_ID}] Đã dùng ≥50% ngưỡng\n${warn.map(line).join("\n")}`);
+async function check(env) {
+  const usage = await getUsage(env);
+  const maxRead = Number(env.MAX_D1_ROWS_READ);
+  const maxWrite = Number(env.MAX_D1_ROWS_WRITTEN);
+  const maxReq = Number(env.MAX_WORKER_REQUESTS);
+
+  // Reason per script: a database it binds is over limit, or its own request count is.
+  const overDb = Object.entries(usage.databases)
+    .filter(([, u]) => u.rowsRead >= maxRead || u.rowsWritten >= maxWrite);
+  const reasons = {};
+  if (overDb.length) {
+    for (const s of await listScripts(env)) {
+      const hit = overDb.find(([id]) => s.d1.includes(id));
+      if (hit) reasons[s.name] = { reason: `D1 ${hit[0]} read=${hit[1].rowsRead} written=${hit[1].rowsWritten}`, ...s };
+    }
   }
-  return { usage: u, limits, over, warn };
+  for (const [name, u] of Object.entries(usage.scripts)) {
+    if (u.requests >= maxReq) reasons[name] ||= { reason: `requests=${u.requests}`, name };
+  }
+
+  const actions = [];
+  for (const [name, r] of Object.entries(reasons)) {
+    if (!inScope(env, name)) { actions.push({ name, skipped: "out of scope", reason: r.reason }); continue; }
+    if (r.ownsDurableObjects) { actions.push({ name, skipped: "defines Durable Objects, cannot stub", reason: r.reason }); continue; }
+    if (env.DRY_RUN === "true") { actions.push({ name, dryRun: true, reason: r.reason }); continue; }
+    actions.push(await killScript(env, name, r.reason).catch((e) => ({ name, error: String(e) })));
+  }
+
+  const notify = actions.filter((a) => a.killed || a.error || a.skipped === "defines Durable Objects, cannot stub");
+  if (notify.length && !(await env.GUARD_KV.get(`ALERTED:${notify.map((a) => a.name).join(",")}`))) {
+    await env.GUARD_KV.put(`ALERTED:${notify.map((a) => a.name).join(",")}`, "1", { expirationTtl: 86400 });
+    await alert(env, `🛑 [${env.CF_ACCOUNT_ID}] spend guard\n${notify.map((a) => JSON.stringify(a)).join("\n")}`);
+  }
+  return { usage, limits: { maxRead, maxWrite, maxReq }, actions, killed: await listKilled(env) };
 }
 
 export default {
   async scheduled(_e, env, ctx) { ctx.waitUntil(check(env)); },
-  // GET /status để xem nhanh (cần header x-guard-key); POST /reset (header x-guard-key = CF_API_TOKEN) để gỡ kill switch
+  // Every request needs header x-guard-key = CF_API_TOKEN.
+  // GET /            run a check and return usage + actions
+  // POST /kill?script=NAME     manual kill (for testing)
+  // POST /restore?script=NAME  restore one script; without script: restore all killed scripts
   async fetch(req, env) {
-    const url = new URL(req.url);
-    // Mọi request đều cần khóa: tránh người lạ đọc usage hoặc kích hoạt check()
     if (!env.CF_API_TOKEN || req.headers.get("x-guard-key") !== env.CF_API_TOKEN) {
       return new Response("forbidden", { status: 403 });
     }
-    if (url.pathname === "/reset" && req.method === "POST") {
-      await env.GUARD_KV.delete("SPEND_KILL");
-      return new Response("reset ok");
+    const url = new URL(req.url);
+    const script = url.searchParams.get("script");
+    if (req.method === "POST" && url.pathname === "/kill" && script) {
+      if (!inScope(env, script)) return new Response("out of scope", { status: 400 });
+      return Response.json(await killScript(env, script, "manual"));
+    }
+    if (req.method === "POST" && url.pathname === "/restore") {
+      const names = script ? [script] : await listKilled(env);
+      return Response.json(await Promise.all(names.map((n) => restoreScript(env, n))));
     }
     return Response.json(await check(env));
   },
