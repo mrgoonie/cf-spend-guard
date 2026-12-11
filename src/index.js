@@ -99,7 +99,12 @@ async function check(env) {
 }
 
 export default {
-  async scheduled(_e, env, ctx) { ctx.waitUntil(check(env)); },
+  async scheduled(_e, env, ctx) {
+    ctx.waitUntil(check(env).then(
+      (r) => console.log(JSON.stringify({ actions: r.actions, killed: r.killed })),
+      (e) => console.error("check failed:", String(e)),
+    ));
+  },
   // Every request needs header x-guard-key = CF_API_TOKEN.
   // GET /            run a check and return usage + actions
   // POST /kill?script=NAME     manual kill (for testing)

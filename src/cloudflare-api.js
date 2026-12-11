@@ -25,17 +25,27 @@ export async function graphql(env, query, variables) {
 }
 
 // Map every Worker script to its D1 database ids and whether it can be stubbed.
+// Bindings are read from the version that is live now: /settings reflects the latest
+// uploaded version, which after a kill/restore is the stub and has no bindings.
 // Scripts that define Durable Object classes cannot be replaced by a stub (migrations would break).
+export async function liveBindings(env, name) {
+  const dep = await cf(env, `/workers/scripts/${name}/deployments`);
+  const ids = (dep.deployments?.[0]?.versions || []).map((v) => v.version_id);
+  const versions = await Promise.all(ids.map((id) => cf(env, `/workers/scripts/${name}/versions/${id}`)));
+  return versions.flatMap((v) => v.resources?.bindings || []);
+}
+
 export async function listScripts(env) {
   const scripts = await cf(env, "/workers/scripts");
   return Promise.all(scripts.map(async (s) => {
-    const settings = await cf(env, `/workers/scripts/${s.id}/settings`).catch(() => ({ bindings: [] }));
-    const bindings = settings.bindings || [];
+    const bindings = await liveBindings(env, s.id).catch((e) => {
+      console.error("bindings failed", s.id, String(e).slice(0, 300));
+      return [];
+    });
     return {
       name: s.id,
       d1: bindings.filter((b) => b.type === "d1").map((b) => b.id || b.database_id),
       ownsDurableObjects: bindings.some((b) => b.type === "durable_object_namespace" && (!b.script_name || b.script_name === s.id)),
-      queueConsumer: Array.isArray(s.consumers) ? s.consumers.length > 0 : false,
     };
   }));
 }

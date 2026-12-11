@@ -56,6 +56,7 @@ Fix the cause (or raise the threshold) before restoring, otherwise the next run 
 
 - Analytics data lags a few minutes and the period is computed in UTC, so numbers are estimates, not your invoice. Expect 5 to 10 minutes between crossing a threshold and the stub going live; set thresholds with that margin.
 - Deploying a new version of a stubbed Worker (for example from CI) replaces the stub. The next run stubs it again while the database is still over its threshold.
+- After a kill, the stub stays the *latest uploaded* version even once restored. `wrangler secret put` and dashboard setting edits build on the latest version, so on a restored Worker they would ship the stub. Redeploy the Worker from source (CI) after a restore before changing its secrets or settings.
 - Direct D1 access through the REST API is not covered.
 - Use it together with Cloudflare's own Billing budget and Usage based billing alerts.
 
